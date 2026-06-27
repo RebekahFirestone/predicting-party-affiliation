@@ -1,0 +1,24 @@
+# Raw and cleaned data — too large for GitHub and subject to redistribution restrictions
+data/raw/
+data/cleaned/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# R
+.Rhistory
+data/.Rhistory
+.RData
+.Rproj.user/
+
+# Generated notebook outputs
+notebooks/*.html
+
+# macOS
+.DS_Store
+
+# Claude Code
+.claude/

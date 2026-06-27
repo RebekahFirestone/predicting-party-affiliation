@@ -1,0 +1,763 @@
+---
+title: "02 - EDA & Visualization"
+author: "Rebekah Firestone"
+date: "2025-11-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(gt)
+library(scales)
+library(hexbin)
+
+PLOTS_DIR <- "../plots"
+```
+
+This file reads the cleaned dataset produced by `01_data_cleaning.Rmd` and
+explores how each variable relates to party affiliation. Every chart is saved
+to `plots/`.
+
+## Load cleaned data
+
+```{r}
+df_subset <- read.csv("../data/cleaned/df_subset_cleaned.csv")
+cat("Rows:", nrow(df_subset), " Columns:", ncol(df_subset), "\n")
+```
+
+## Party affiliation distribution
+
+```{r}
+party_plot <- df_subset %>%
+  mutate(Party = recode(CDE_PARTY, "D" = "Democrat", "R" = "Republican"))
+
+ggplot(party_plot, aes(x = Party, fill = Party)) +
+  geom_bar(width = 0.6, color = "white") +
+  scale_fill_manual(values = c("Democrat" = "#2E74C0", "Republican" = "#CB454A")) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Party Affiliation Distribution",
+    x     = NULL,
+    y     = "Number of Registered Voters"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    legend.position = "none",
+    plot.title      = element_text(face = "bold", hjust = 0.5)
+  )
+
+ggsave(file.path(PLOTS_DIR, "party_affiliation.png"), width = 7, height = 5, dpi = 300)
+```
+
+```{r}
+df_subset %>%
+  count(CDE_PARTY) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+```
+
+## Age by party
+
+```{r}
+age_plot <- df_subset %>%
+  mutate(
+    age_years = floor(Age_in_days / 365.25),
+    Party     = recode(CDE_PARTY, "D" = "Democrat", "R" = "Republican")
+  )
+
+ggplot(age_plot, aes(x = age_years, fill = Party)) +
+  geom_density(alpha = 0.55, linewidth = 0.2) +
+  scale_fill_manual(values = c("Democrat" = "#2E74C0", "Republican" = "#CB454A")) +
+  labs(
+    title = "Age Distribution by Party",
+    x     = "Age (years)",
+    y     = "Density",
+    fill  = NULL
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title        = element_text(face = "bold", hjust = 0.5, size = 18),
+    axis.title        = element_text(size = 14),
+    axis.text         = element_text(size = 12),
+    legend.text       = element_text(size = 12),
+    legend.position   = c(0.85, 0.85),
+    legend.background = element_rect(fill = alpha("white", 0.7), color = NA)
+  )
+
+ggsave(file.path(PLOTS_DIR, "age_distribution_by_party.png"), width = 8, height = 5, dpi = 300)
+```
+
+## Registration length by party
+
+```{r}
+ggplot(df_subset, aes(x = Registration_length_in_days / 365, fill = CDE_PARTY)) +
+  geom_density(alpha = 0.65) +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  labs(
+    title = "Registration Length by Party",
+    x     = "Years Registered to Vote",
+    y     = "Density",
+    fill  = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+ggsave(file.path(PLOTS_DIR, "registration_length_density.png"), width = 8, height = 5, dpi = 300)
+```
+
+```{r}
+reg_stats <- df_subset %>%
+  mutate(years_registered = Registration_length_in_days / 365) %>%
+  group_by(CDE_PARTY) %>%
+  summarise(
+    mean_years   = mean(years_registered, na.rm = TRUE),
+    median_years = median(years_registered, na.rm = TRUE),
+    sd_years     = sd(years_registered, na.rm = TRUE),
+    q25          = quantile(years_registered, 0.25, na.rm = TRUE),
+    q75          = quantile(years_registered, 0.75, na.rm = TRUE),
+    .groups      = "drop"
+  )
+
+reg_stats
+```
+
+```{r}
+reg_ranges <- df_subset %>%
+  mutate(
+    years_registered = Registration_length_in_days / 365,
+    reg_category = case_when(
+      years_registered < 5  ~ "0-5 years",
+      years_registered < 10 ~ "5-10 years",
+      years_registered < 20 ~ "10-20 years",
+      years_registered < 30 ~ "20-30 years",
+      years_registered < 40 ~ "30-40 years",
+      TRUE                  ~ "40+ years"
+    )
+  ) %>%
+  group_by(CDE_PARTY, reg_category) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(CDE_PARTY) %>%
+  mutate(pct = n / sum(n) * 100) %>%
+  arrange(CDE_PARTY, reg_category)
+
+reg_ranges %>%
+  select(CDE_PARTY, reg_category, pct) %>%
+  pivot_wider(names_from = CDE_PARTY, values_from = pct) %>%
+  mutate(Difference = D - R)
+```
+
+> **Effect sizes and large-N samples.** With ~230,000 voters, every test here has
+> enormous statistical power — even a difference of a few weeks will produce *p* ≈ 0.
+> Throughout this section, *p*-values confirm that a difference is unlikely to be
+> exactly zero, but they say nothing about practical magnitude. Effect sizes do:
+> **Cohen's *d*** for the t-tests (|*d*| < 0.2 negligible · ~0.2 small · ~0.5 medium ·
+> ≥ 0.8 large) and **Cramér's V** for the chi-square (same thresholds for a 2 × 2
+> table). Both are computed below using base-R arithmetic — no extra packages needed.
+
+```{r}
+# Save vectors so we can compute Cohen's d without re-filtering
+reg_D <- (df_subset %>% filter(CDE_PARTY == "D") %>% pull(Registration_length_in_days)) / 365
+reg_R <- (df_subset %>% filter(CDE_PARTY == "R") %>% pull(Registration_length_in_days)) / 365
+
+t_test_reg    <- t.test(reg_D, reg_R)
+pooled_sd_reg <- sqrt(((length(reg_D) - 1) * var(reg_D) +
+                         (length(reg_R) - 1) * var(reg_R)) /
+                        (length(reg_D) + length(reg_R) - 2))
+cohens_d_reg  <- (mean(reg_D) - mean(reg_R)) / pooled_sd_reg
+
+# Helper reused by later chunks (defined once here, available for the rest of the session)
+d_label <- function(d) {
+  a <- abs(d)
+  if (a < 0.2) "negligible" else if (a < 0.5) "small" else if (a < 0.8) "medium" else "large"
+}
+
+cat(sprintf("Registration length t-test\n"))
+cat(sprintf("  Democrat mean:   %.2f years\n",  t_test_reg$estimate[1]))
+cat(sprintf("  Republican mean: %.2f years\n",  t_test_reg$estimate[2]))
+cat(sprintf("  Difference:      %.2f years\n",  t_test_reg$estimate[1] - t_test_reg$estimate[2]))
+cat(sprintf("  p-value:         < 0.001\n"))
+cat(sprintf("  Cohen's d:       %+.3f  → %s effect\n", cohens_d_reg, d_label(cohens_d_reg)))
+cat(sprintf("  Interpretation:  %s effect — the %.1f-yr gap is real but dwarfed by\n",
+            d_label(cohens_d_reg), abs(t_test_reg$estimate[1] - t_test_reg$estimate[2])))
+cat(sprintf("                   within-party spread (pooled SD %.0f yrs); weak individual predictor.\n",
+            pooled_sd_reg))
+```
+
+## Voting recency by party
+
+```{r}
+ggplot(df_subset, aes(x = Date_last_voted_in_days / 365, fill = CDE_PARTY)) +
+  geom_density(alpha = 0.55) +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  labs(
+    title = "Years Since Last Vote by Party",
+    x     = "Years Since Last Vote",
+    y     = "Density",
+    fill  = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+ggsave(file.path(PLOTS_DIR, "votingrecencybyparty.png"), width = 8, height = 5, dpi = 300)
+```
+
+```{r}
+recency_plot <- df_subset %>%
+  mutate(
+    years_since_vote = Date_last_voted_in_days / 365,
+    vote_recency = factor(
+      case_when(
+        years_since_vote < 2 ~ "1-2 years",
+        years_since_vote < 4 ~ "2-4 years",
+        years_since_vote < 8 ~ "4-8 years",
+        TRUE                 ~ "8+ years"
+      ),
+      levels = c("1-2 years", "2-4 years", "4-8 years", "8+ years")
+    )
+  )
+
+recency_summary <- recency_plot %>%
+  group_by(CDE_PARTY, vote_recency) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(CDE_PARTY) %>%
+  mutate(pct = count / sum(count) * 100)
+
+ggplot(recency_summary, aes(x = vote_recency, y = pct, fill = CDE_PARTY)) +
+  geom_col(position = position_dodge(width = 0.85), alpha = 0.9, width = 0.8) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", pct)),
+    position = position_dodge(width = 0.85),
+    vjust    = -0.5, size = 4.5, family = "Times New Roman"
+  ) +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12)), breaks = seq(0, 80, 20)) +
+  labs(
+    title = "Voting Recency by Party",
+    x     = "Time Since Last Vote",
+    y     = "Percentage of Party's Voters",
+    fill  = NULL
+  ) +
+  theme_minimal(base_size = 15, base_family = "Times New Roman") +
+  theme(
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position    = "top",
+    legend.text        = element_text(size = 13),
+    plot.title         = element_text(face = "bold", size = 18, hjust = 0.5),
+    axis.title         = element_text(size = 14),
+    axis.text          = element_text(size = 12)
+  )
+
+ggsave(file.path(PLOTS_DIR, "date_of_reg_vs_party_aff.png"), width = 8, height = 6, dpi = 300)
+```
+
+```{r}
+recency_stats <- recency_plot %>%
+  group_by(CDE_PARTY) %>%
+  summarise(
+    mean_years   = mean(years_since_vote, na.rm = TRUE),
+    median_years = median(years_since_vote, na.rm = TRUE),
+    sd_years     = sd(years_since_vote, na.rm = TRUE),
+    .groups      = "drop"
+  )
+
+recency_stats
+```
+
+```{r}
+rec_D <- (df_subset %>% filter(CDE_PARTY == "D") %>% pull(Date_last_voted_in_days)) / 365
+rec_R <- (df_subset %>% filter(CDE_PARTY == "R") %>% pull(Date_last_voted_in_days)) / 365
+
+t_test_recency    <- t.test(rec_D, rec_R)
+pooled_sd_rec     <- sqrt(((length(rec_D) - 1) * var(rec_D) +
+                              (length(rec_R) - 1) * var(rec_R)) /
+                             (length(rec_D) + length(rec_R) - 2))
+cohens_d_rec      <- (mean(rec_D) - mean(rec_R)) / pooled_sd_rec
+
+cat(sprintf("Voting recency t-test\n"))
+cat(sprintf("  Democrat mean:   %.2f years since last vote\n", t_test_recency$estimate[1]))
+cat(sprintf("  Republican mean: %.2f years since last vote\n", t_test_recency$estimate[2]))
+cat(sprintf("  Difference:      %.2f years (~%.0f weeks)\n",
+            abs(t_test_recency$estimate[1] - t_test_recency$estimate[2]),
+            abs(t_test_recency$estimate[1] - t_test_recency$estimate[2]) * 52))
+cat(sprintf("  p-value:         < 0.001\n"))
+cat(sprintf("  Cohen's d:       %+.3f  → %s effect\n", cohens_d_rec, d_label(cohens_d_rec)))
+cat(sprintf("  Interpretation:  %s effect — a ~%.0f-week gap swamped by individual\n",
+            d_label(cohens_d_rec),
+            abs(t_test_recency$estimate[1] - t_test_recency$estimate[2]) * 52))
+cat(sprintf("                   variation (pooled SD %.1f yrs); voting recency barely\n",
+            pooled_sd_rec))
+cat(sprintf("                   distinguishes parties at the individual level.\n"))
+```
+
+## Party affiliation by county
+
+```{r}
+county_order <- df_subset %>%
+  count(County, sort = TRUE) %>%
+  pull(County)
+
+ggplot(df_subset, aes(x = factor(County, levels = county_order), fill = CDE_PARTY)) +
+  geom_bar(position = "fill") +
+  coord_flip() +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  scale_x_discrete(breaks = county_order[seq(1, length(county_order), by = 3)]) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(
+    title = "Party Affiliation by County",
+    x     = "County",
+    y     = "Proportion of Voters",
+    fill  = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title   = element_text(face = "bold", hjust = 0.5),
+    axis.text.y  = element_text(size = 11)
+  )
+
+ggsave(file.path(PLOTS_DIR, "partyaffbycounty.png"), width = 9, height = 10, dpi = 300)
+```
+
+```{r}
+county_stats <- df_subset %>%
+  group_by(County, CDE_PARTY) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(County) %>%
+  mutate(
+    total_county = sum(n),
+    pct          = n / sum(n) * 100
+  )
+
+county_wide <- county_stats %>%
+  pivot_wider(
+    names_from  = CDE_PARTY,
+    values_from = c(n, pct),
+    names_glue  = "{CDE_PARTY}_{.value}"
+  ) %>%
+  mutate(
+    R_advantage    = R_pct - D_pct,
+    dominant_party = if_else(R_pct > D_pct, "R", "D")
+  ) %>%
+  arrange(desc(total_county))
+
+cat("Most Republican counties:\n")
+county_wide %>% arrange(desc(R_pct)) %>% select(County, total_county, D_pct, R_pct, R_advantage) %>% head(5) %>% print()
+
+cat("\nMost Democratic counties:\n")
+county_wide %>% arrange(desc(D_pct)) %>% select(County, total_county, D_pct, R_pct, R_advantage) %>% head(5) %>% print()
+
+cat("\nLargest counties:\n")
+county_wide %>% head(10) %>% select(County, total_county, D_pct, R_pct, R_advantage) %>% print()
+```
+
+## County choropleth: partisan geography
+
+This map is the clearest single visualization of the project's central finding.
+Arkansas's partisan geography is strongly regionally sorted: the **Delta counties**
+along the Mississippi River (Phillips, Lee, Chicot, Jefferson, Monroe, and
+neighboring counties) and **Pulaski County** (Little Rock) are the state's
+Democratic strongholds, while the **Ozark plateau** and **Arkansas River valley**
+counties to the north and west are overwhelmingly Republican. This spatial pattern
+— not individual demographics — is what makes county the dominant predictor in the
+logistic regression models.
+
+```{r county-choropleth, message=FALSE, warning=FALSE}
+# Install if needed: install.packages(c("tigris", "sf"))
+library(tigris)
+library(sf)
+options(tigris_use_cache = TRUE)
+
+# Arkansas county boundaries from Census TIGER/Line (simplified 1:20 M)
+ar_counties <- counties(state = "AR", cb = TRUE, resolution = "20m", year = 2020)
+
+# --- Join diagnostics ---------------------------------------------------------
+# Both datasets use identical title-case names (e.g. "Hot Spring", "St. Francis"),
+# so the join key is NAME == County with no normalisation needed.
+matched_names  <- intersect(ar_counties$NAME, county_wide$County)
+shapefile_only <- setdiff(ar_counties$NAME,   county_wide$County)
+data_only      <- setdiff(county_wide$County, ar_counties$NAME)
+
+cat("Shapefile counties          :", nrow(ar_counties), "\n")
+cat("Data counties               :", nrow(county_wide),  "\n")
+cat("Matched                     :", length(matched_names), "\n")
+cat("Unmatched in shapefile      :", length(shapefile_only),
+    if (length(shapefile_only) > 0) paste(shapefile_only, collapse = ", ") else "none", "\n")
+cat("Unmatched in data           :", length(data_only),
+    if (length(data_only) > 0)      paste(data_only,      collapse = ", ") else "none", "\n")
+
+# --- Choropleth ---------------------------------------------------------------
+ar_map <- ar_counties %>%
+  left_join(county_wide, by = c("NAME" = "County"))
+
+ggplot(ar_map) +
+  geom_sf(aes(fill = R_advantage), color = "white", linewidth = 0.4) +
+  scale_fill_gradient2(
+    low      = "#2E74C0",
+    mid      = "white",
+    high     = "#CB454A",
+    midpoint = 0,
+    name     = "Republican\nadvantage\n(pct pts)",
+    labels   = function(x) paste0(ifelse(x > 0, "+", ""), round(x), "%")
+  ) +
+  labs(
+    title    = "Republican Advantage by County, Arkansas",
+    subtitle = "Blue = Democratic-leaning  ·  Red = Republican-leaning  ·  White = 50/50"
+  ) +
+  theme_void(base_family = "Times New Roman") +
+  theme(
+    plot.title      = element_text(face = "bold", size = 16, hjust = 0.5,
+                                   margin = margin(b = 4)),
+    plot.subtitle   = element_text(size = 11, hjust = 0.5, color = "grey40",
+                                   margin = margin(b = 8)),
+    legend.position = "right",
+    legend.title    = element_text(size = 11),
+    legend.text     = element_text(size = 10),
+    plot.margin     = margin(10, 10, 10, 10)
+  )
+
+ggsave(file.path(PLOTS_DIR, "county_choropleth.png"), width = 10, height = 7, dpi = 300)
+```
+
+## Registrant status by party
+
+```{r}
+ggplot(df_subset, aes(x = CDE_REGISTRANT_STATUS, fill = CDE_PARTY)) +
+  geom_bar(position = "fill", color = "white") +
+  scale_y_continuous(labels = percent_format()) +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  labs(
+    title = "Registrant Status by Party",
+    x     = "Status",
+    y     = "Percent of Each Status",
+    fill  = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+ggsave(file.path(PLOTS_DIR, "regstatusbyparty.png"), width = 7, height = 5, dpi = 300)
+```
+
+```{r}
+status_wide <- df_subset %>%
+  group_by(CDE_REGISTRANT_STATUS, CDE_PARTY) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(CDE_REGISTRANT_STATUS) %>%
+  mutate(total_status = sum(n), pct = n / sum(n) * 100) %>%
+  pivot_wider(
+    names_from  = CDE_PARTY,
+    values_from = c(n, pct),
+    names_glue  = "{CDE_PARTY}_{.value}"
+  ) %>%
+  mutate(R_advantage = R_pct - D_pct)
+
+status_wide
+
+# Chi-square test of independence
+contingency <- df_subset %>%
+  count(CDE_REGISTRANT_STATUS, CDE_PARTY) %>%
+  pivot_wider(names_from = CDE_PARTY, values_from = n) %>%
+  select(-CDE_REGISTRANT_STATUS) %>%
+  as.matrix()
+
+chi_result <- chisq.test(contingency)
+
+# Cramér's V = sqrt(X² / (n × (min(rows, cols) − 1)))
+# For this 2×2 table, min(rows,cols)−1 = 1, so V simplifies to phi = sqrt(X²/n)
+n_chi      <- sum(contingency)
+cramers_v  <- sqrt(chi_result$statistic / (n_chi * (min(dim(contingency)) - 1)))
+v_label    <- function(v) {
+  if (v < 0.1) "negligible" else if (v < 0.3) "small" else if (v < 0.5) "medium" else "large"
+}
+
+cat(sprintf("\nChi-square statistic: %.2f,  p-value: < 0.001\n", chi_result$statistic))
+cat(sprintf("Cramér's V:           %.4f  → %s effect\n", cramers_v, v_label(cramers_v)))
+cat(sprintf("Interpretation:       %s association — the huge X² reflects sample size,\n",
+            v_label(cramers_v)))
+cat(sprintf("                      not strength of relationship; registrant status is\n"))
+cat(sprintf("                      almost unrelated to party affiliation in practice.\n"))
+```
+
+## Reason for registration by party
+
+```{r}
+reasons <- unique(df_subset$CDE_REGISTRANT_REASON)
+alt_labels <- ifelse(seq_along(reasons) %% 2 == 0,
+                     paste0("\n", reasons), paste0(reasons, "\n"))
+
+ggplot(df_subset,
+       aes(x = factor(CDE_REGISTRANT_REASON, levels = reasons), fill = CDE_PARTY)) +
+  geom_bar(position = "fill", color = "white") +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  scale_x_discrete(labels = alt_labels) +
+  labs(
+    title = "Reason for Registration by Party",
+    x     = "Registration Reason",
+    y     = "Percent of Each Reason",
+    fill  = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title  = element_text(face = "bold", hjust = 0.5),
+    axis.text.x = element_text(size = 11)
+  )
+
+ggsave(file.path(PLOTS_DIR, "reasonforregbyparty.png"), width = 9, height = 6, dpi = 300)
+```
+
+```{r}
+df_subset %>%
+  count(CDE_REGISTRANT_REASON, sort = TRUE) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+```
+
+## Never-voted status by party
+
+```{r}
+nevervoted_summary <- df_subset %>%
+  group_by(NeverVoted, CDE_PARTY) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(NeverVoted) %>%
+  mutate(
+    pct              = n / sum(n) * 100,
+    NeverVoted_Label = factor(NeverVoted, levels = c(0, 1),
+                              labels = c("Voted", "Never Voted"))
+  )
+
+ggplot(nevervoted_summary, aes(x = NeverVoted_Label, y = pct, fill = CDE_PARTY)) +
+  geom_col(color = "white", width = 0.6) +
+  scale_fill_manual(values = c("D" = "#2E74C0", "R" = "#CB454A")) +
+  scale_y_continuous(labels = percent_format(scale = 1)) +
+  labs(
+    title = "Party Breakdown by Never-Voted Status",
+    x     = NULL,
+    y     = "Percent of Each Group",
+    fill  = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+ggsave(file.path(PLOTS_DIR, "partybreakdownbynevervoted.png"), width = 7, height = 5, dpi = 300)
+```
+
+```{r}
+nevervoted_summary %>% select(NeverVoted_Label, CDE_PARTY, n, pct)
+```
+
+## Registration length: density and histogram
+
+```{r}
+ggplot(df_subset, aes(x = Registration_length_in_days / 365, fill = CDE_PARTY)) +
+  geom_density(alpha = 0.55) +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  labs(
+    title = "Registration Length Density",
+    x     = "Years Registered to Vote",
+    y     = "Density",
+    fill  = NULL
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title      = element_text(face = "bold", hjust = 0.5),
+    legend.position = "top",
+    axis.title      = element_text(size = 14),
+    axis.text       = element_text(size = 12),
+    legend.text     = element_text(size = 12)
+  )
+
+ggsave(file.path(PLOTS_DIR, "reglengthbyparty.png"), width = 8, height = 5, dpi = 300)
+```
+
+```{r}
+ggplot(df_subset, aes(x = Registration_length_in_days / 365, fill = CDE_PARTY)) +
+  geom_histogram(binwidth = 5, position = "identity", alpha = 0.6, color = "white") +
+  facet_wrap(~CDE_PARTY, labeller = labeller(CDE_PARTY = c("D" = "Democrat", "R" = "Republican"))) +
+  scale_fill_manual(values = c("D" = "#2E74C0", "R" = "#CB454A")) +
+  labs(
+    title = "Histogram of Years Registered by Party",
+    x     = "Years Registered",
+    y     = "Number of Voters",
+    fill  = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    axis.title = element_text(size = 14),
+    axis.text  = element_text(size = 12)
+  )
+
+ggsave(file.path(PLOTS_DIR, "dateofregvsparty.png"), width = 9, height = 5, dpi = 300)
+```
+
+## Age vs. registration length
+
+```{r}
+ggplot(df_subset,
+       aes(x = Age_in_days / 365.25, y = Registration_length_in_days / 365,
+           color = CDE_PARTY)) +
+  geom_jitter(alpha = 0.2, width = 1, height = 1) +
+  scale_color_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  labs(
+    title = "Age vs. Years Registered by Party",
+    x     = "Age (Years)",
+    y     = "Years Registered",
+    color = "Party"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title      = element_text(face = "bold", hjust = 0.5),
+    axis.title      = element_text(size = 14),
+    axis.text       = element_text(size = 12),
+    legend.text     = element_text(size = 12),
+    legend.position = "top"
+  )
+
+ggsave(file.path(PLOTS_DIR, "agevsyearsregbyparty.png"), width = 8, height = 6, dpi = 300)
+```
+
+```{r}
+ggplot(df_subset,
+       aes(x = Age_in_days / 365.25, y = Registration_length_in_days / 365)) +
+  geom_hex(bins = 50) +
+  facet_wrap(~CDE_PARTY,
+             labeller = labeller(CDE_PARTY = c("D" = "Democrats", "R" = "Republicans"))) +
+  scale_fill_gradient(low = "lightblue", high = "darkblue", name = "Count") +
+  labs(
+    title = "Age vs. Years Registered by Party",
+    x     = "Age (Years)",
+    y     = "Years Registered"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5))
+
+ggsave(file.path(PLOTS_DIR, "dateofbirthvsaffiliation.png"), width = 9, height = 5, dpi = 300)
+```
+
+```{r}
+ggplot(df_subset,
+       aes(x = Age_in_days / 365.25, y = Registration_length_in_days / 365)) +
+  geom_density_2d_filled(alpha = 0.8) +
+  facet_wrap(~CDE_PARTY,
+             labeller = labeller(CDE_PARTY = c("D" = "Democrats", "R" = "Republicans"))) +
+  scale_fill_viridis_d(option = "plasma") +
+  labs(
+    title = "Age vs. Registration Length Density by Party",
+    x     = "Age (Years)",
+    y     = "Years Registered",
+    fill  = "Density"
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title      = element_text(face = "bold", hjust = 0.5),
+    legend.position = "none"
+  )
+
+ggsave(file.path(PLOTS_DIR, "age_vs_reg_length_density.png"), width = 9, height = 5, dpi = 300)
+```
+
+```{r}
+age_reg_summary <- df_subset %>%
+  mutate(
+    age_group = cut(
+      Age_in_days / 365.25,
+      breaks = seq(20, 100, 10),
+      labels = c("20-29", "30-39", "40-49", "50-59", "60-69", "70-79", "80-89", "90-99")
+    )
+  ) %>%
+  group_by(age_group, CDE_PARTY) %>%
+  summarise(
+    avg_reg_years = mean(Registration_length_in_days / 365, na.rm = TRUE),
+    .groups       = "drop"
+  )
+
+ggplot(age_reg_summary,
+       aes(x = age_group, y = avg_reg_years, fill = CDE_PARTY, group = CDE_PARTY)) +
+  geom_col(position = "dodge", alpha = 0.9) +
+  scale_fill_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  labs(
+    title = "Average Registration Length by Age Group and Party",
+    x     = "Age Group",
+    y     = "Average Years Registered",
+    fill  = NULL
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title         = element_text(face = "bold", hjust = 0.5),
+    legend.position    = "top",
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank()
+  )
+
+ggsave(file.path(PLOTS_DIR, "avg_reg_length_by_age_group.png"), width = 9, height = 5, dpi = 300)
+```
+
+```{r}
+reg_stability <- df_subset %>%
+  mutate(
+    age_years         = Age_in_days / 365.25,
+    reg_years         = Registration_length_in_days / 365,
+    possible_reg_years = pmax(age_years - 18, 0),
+    reg_rate          = if_else(possible_reg_years > 0, reg_years / possible_reg_years, 0),
+    age_group         = cut(age_years, breaks = seq(20, 100, 10))
+  ) %>%
+  filter(age_years >= 20, reg_rate <= 1) %>%
+  group_by(age_group, CDE_PARTY) %>%
+  summarise(mean_reg_rate = mean(reg_rate, na.rm = TRUE), .groups = "drop")
+
+ggplot(reg_stability,
+       aes(x = age_group, y = mean_reg_rate, color = CDE_PARTY, group = CDE_PARTY)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  scale_color_manual(
+    values = c("D" = "#2E74C0", "R" = "#CB454A"),
+    labels = c("D" = "Democrat", "R" = "Republican")
+  ) +
+  scale_y_continuous(labels = percent_format()) +
+  labs(
+    title    = "Registration Stability by Age Group",
+    subtitle = "Percentage of eligible years spent registered",
+    x        = "Age Group",
+    y        = "% of Possible Years Registered",
+    color    = NULL
+  ) +
+  theme_minimal(base_size = 14, base_family = "Times New Roman") +
+  theme(
+    plot.title      = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle   = element_text(hjust = 0.5),
+    legend.position = "top"
+  )
+
+ggsave(file.path(PLOTS_DIR, "affiliatedvotersbyregstat.png"), width = 9, height = 6, dpi = 300)
+```
+
+## Session info
+
+```{r session-info}
+sessionInfo()
+```

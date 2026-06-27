@@ -1,0 +1,226 @@
+---
+title: "01 - Data Cleaning"
+author: "Rebekah Firestone"
+date: "2025-11-12"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(gt)
+library(scales)
+
+# Fixed so the pipeline produces identical numbers on every re-run regardless
+# of when the notebook is knitted.
+REFERENCE_DATE <- as.Date("2025-11-12")
+```
+
+This file takes the raw Arkansas voter registration export and produces
+`data/cleaned/df_subset_cleaned.csv`, the input used by both
+`02_eda_visualization.Rmd` and the Python modeling notebook. No exploratory
+charts live here — see `02_eda_visualization.Rmd` for the full visual
+exploration.
+
+## Load raw data
+
+```{r}
+df <- read.csv("../data/raw/VR.csv")
+cat("Rows:", nrow(df), " Columns:", ncol(df), "\n")
+```
+
+## Quick sanity check before filtering
+
+```{r}
+df %>%
+  mutate(party_group = if_else(CDE_PARTY %in% c("D", "R"), CDE_PARTY, "Other")) %>%
+  count(party_group) %>%
+  mutate(pct = round(n / sum(n) * 100, 1)) %>%
+  arrange(desc(n))
+```
+
+## Filter to two-party registrants
+
+```{r}
+n_before <- nrow(df)
+df <- df %>%
+  filter(CDE_PARTY %in% c("D", "R"))
+n_removed <- n_before - nrow(df)
+cat("Rows after two-party filter:", nrow(df), " (", n_removed, "removed)\n")
+```
+
+## Missing-value audit (raw, filtered)
+
+```{r}
+miss_summary <- df %>%
+  summarise(across(everything(), ~ sum(is.na(.) | . == ""))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "missing_count") %>%
+  mutate(percent_missing = round(missing_count / nrow(df) * 100, 4)) %>%
+  left_join(
+    tibble(
+      variable = names(df),
+      unique_count = sapply(df, function(x) length(unique(na.omit(x))))
+    ),
+    by = "variable"
+  ) %>%
+  arrange(desc(percent_missing))
+
+miss_summary
+```
+
+```{r}
+miss_summary %>%
+  rename(
+    "Variable"           = variable,
+    "Missing Count"      = missing_count,
+    "Percent Missing (%)" = percent_missing,
+    "Unique Values"      = unique_count
+  ) %>%
+  gt() %>%
+  tab_header(title = md("**Summary of Missing and Unique Values**")) %>%
+  fmt_number(columns = "Percent Missing (%)", decimals = 2) %>%
+  cols_align(align = "center",
+             columns = c("Missing Count", "Percent Missing (%)", "Unique Values")) %>%
+  tab_style(style = cell_text(weight = "bold"),
+            locations = cells_column_labels(everything())) %>%
+  tab_options(
+    table.font.names  = "Arial",
+    table.font.size   = 12,
+    data_row.padding  = px(6),
+    heading.align     = "center"
+  ) %>%
+  opt_row_striping()
+```
+
+## Select relevant columns
+
+```{r}
+columns_to_keep <- c(
+  "County",
+  "CDE_PARTY",                   # target variable
+  "CDE_REGISTRANT_STATUS",
+  "CDE_REGISTRANT_REASON",
+  "date_of_birth",
+  "date_of_registration",
+  "DateLastVoted",
+  "date_of_party_affiliation",
+  "TEXT_RES_CITY",
+  "TEXT_RES_ZIP5"
+)
+
+df_subset <- df %>%
+  select(any_of(columns_to_keep))
+cat("Rows:", nrow(df_subset), " Columns:", ncol(df_subset), "\n")
+```
+
+## Parse and validate dates
+
+```{r}
+df_subset <- df_subset %>%
+  mutate(
+    date_of_birth              = mdy(date_of_birth),
+    date_of_registration       = mdy(date_of_registration),
+    DateLastVoted              = mdy(DateLastVoted),
+    date_of_party_affiliation  = mdy(date_of_party_affiliation)
+  )
+
+summary(select(df_subset, date_of_birth, date_of_registration,
+               DateLastVoted, date_of_party_affiliation))
+```
+
+```{r}
+n_before <- nrow(df_subset)
+df_subset <- df_subset %>%
+  filter(
+    date_of_registration >= as.Date("1941-01-01"),
+    date_of_registration <= REFERENCE_DATE
+  )
+n_removed <- n_before - nrow(df_subset)
+cat("Rows after registration-date bounds filter:", nrow(df_subset), " (", n_removed, "removed)\n")
+summary(select(df_subset, date_of_birth, date_of_registration,
+               DateLastVoted, date_of_party_affiliation))
+```
+
+## Derive numeric features from dates
+
+```{r}
+df_subset <- df_subset %>%
+  mutate(
+    Age_in_days                    = as.numeric(difftime(REFERENCE_DATE, date_of_birth,             units = "days")),
+    Registration_length_in_days    = as.numeric(difftime(REFERENCE_DATE, date_of_registration,      units = "days")),
+    Date_last_voted_in_days        = as.numeric(difftime(REFERENCE_DATE, DateLastVoted,             units = "days")),
+    Date_party_affiliation_in_days = as.numeric(difftime(REFERENCE_DATE, date_of_party_affiliation, units = "days"))
+  ) %>%
+  select(-date_of_birth, -date_of_registration, -DateLastVoted, -date_of_party_affiliation)
+
+names(df_subset)
+```
+
+## Handle remaining missing values
+
+```{r}
+df_subset %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Column", values_to = "NA_count") %>%
+  left_join(
+    df_subset %>%
+      summarise(across(where(is.character), ~ sum(. == "", na.rm = TRUE))) %>%
+      pivot_longer(everything(), names_to = "Column", values_to = "Empty_count"),
+    by = "Column"
+  ) %>%
+  arrange(desc(NA_count + replace_na(Empty_count, 0)))
+```
+
+```{r}
+n_before <- nrow(df_subset)
+df_subset <- df_subset %>%
+  mutate(CDE_REGISTRANT_REASON = if_else(
+    CDE_REGISTRANT_REASON == "", "Unknown", CDE_REGISTRANT_REASON
+  )) %>%
+  filter(!is.na(Date_party_affiliation_in_days)) %>%
+  mutate(
+    NeverVoted              = if_else(is.na(Date_last_voted_in_days), 1L, 0L),
+    Date_last_voted_in_days = if_else(
+      is.na(Date_last_voted_in_days),
+      max(Date_last_voted_in_days, na.rm = TRUE),
+      Date_last_voted_in_days
+    )
+  )
+n_removed <- n_before - nrow(df_subset)
+cat("Rows after dropping missing date_of_party_affiliation:", nrow(df_subset), " (", n_removed, "removed)\n")
+```
+
+```{r}
+# Confirm no missingness remains
+df_subset %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Column", values_to = "NA_count") %>%
+  left_join(
+    df_subset %>%
+      summarise(across(where(is.character), ~ sum(. == "", na.rm = TRUE))) %>%
+      pivot_longer(everything(), names_to = "Column", values_to = "Empty_count"),
+    by = "Column"
+  ) %>%
+  arrange(desc(NA_count + replace_na(Empty_count, 0)))
+```
+
+## Create modeling target and export
+
+```{r}
+df_subset <- df_subset %>%
+  mutate(
+    party_binary = case_when(
+      CDE_PARTY == "D" ~ 1L,
+      CDE_PARTY == "R" ~ 0L
+    )
+  )
+
+dir.create("../data/cleaned/", recursive = TRUE, showWarnings = FALSE)
+write.csv(df_subset, "../data/cleaned/df_subset_cleaned.csv", row.names = FALSE)
+cat("Exported", nrow(df_subset), "rows to data/cleaned/df_subset_cleaned.csv\n")
+```
+
+## Session info
+
+```{r session-info}
+sessionInfo()
+```
